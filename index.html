@@ -709,12 +709,15 @@
               <!-- <button type="button" onclick="exportRsvpCsv()" title="Muat Turun Senarai RSVP (.CSV)" class="text-[10px] text-[#1e3221] font-semibold bg-[#edf4e7] border border-[#2b4530]/20 px-2 py-0.5 rounded-md hover:bg-[#dfeacf] transition active:scale-95 flex items-center gap-1">
                 📥 Muat Turun CSV
               </button> -->
-              <span class="text-[10px] text-[#44634a]">Terkini</span>
+              <button type="button" onclick="fetchWishesFromGoogleSheets(true)" title="Muat semula ucapan dari Google Sheets" class="text-[10px] text-[#44634a] hover:text-[#1e3221] flex items-center gap-1 transition cursor-pointer">
+                <span id="wishesSyncStatus">Terkini</span>
+                <svg id="wishesSyncIcon" class="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" /></svg>
+              </button>
             </div>
           </div>
 
-          <!-- Dynamic Wishes List loaded from localStorage -->
-          <div id="wishesList" class="space-y-2 max-h-56 overflow-y-auto pr-1"></div>
+          <!-- Dynamic Wishes List synced from Google Sheets & localStorage cache -->
+          <div id="wishesList" class="space-y-2 max-h-60 overflow-y-auto pr-1"></div>
         </div>
       </section>
 
@@ -1414,9 +1417,10 @@
     }
 
     // ========================================================
-    // PERSISTENT RSVP & WISHES MANAGEMENT (localStorage & Google Sheets)
+    // PERSISTENT RSVP & WISHES MANAGEMENT (Google Sheets & localStorage Cache)
     // ========================================================
-    const STORAGE_KEY_RSVP = 'wedding_rsvp_wishes_hawa_najmuddin';
+    const STORAGE_KEY_RSVP = 'wedding_rsvp_wishes_hawa_najmuddin_v2';
+    const STORAGE_KEY_RSVP_LEGACY = 'wedding_rsvp_wishes_hawa_najmuddin';
     const STORAGE_KEY_GSHEET = 'wedding_gsheet_url_hawa_najmuddin';
     // URL Webhook Google Sheets Rasmi
     const DEFAULT_GSHEET_URL = 'https://script.google.com/macros/s/AKfycbzwP_KXjQdEXsrNJrMo8b4LgKgaMKeAa0rE0r6LrqIfRDPtI7LtH5e9AlEDxB1VTJrp/exec';
@@ -1427,22 +1431,17 @@
       localStorage.setItem(STORAGE_KEY_GSHEET, DEFAULT_GSHEET_URL);
     }
 
-    const INITIAL_SAMPLE_WISHES = [
-      {
-        name: "Farhan & Keluarga",
-        status: "Hadir",
-        pax: "2",
-        wishes: "Tahniah Hawa & Najmuddin! Semoga sentiasa dilimpahi sakinah, mawaddah & rahmah.",
-        date: "17 Okt"
-      },
-      {
-        name: "Afiqah & Rakan",
-        status: "Hadir",
-        pax: "2",
-        wishes: "Selamat menempuh alam perkahwinan Hawa & Najmuddin! Jumpa di Balik Pulau.",
-        date: "17 Okt"
-      }
-    ];
+    // Bersihkan cache lama supaya data contoh terdahulu tidak bercampur dengan data sebenar
+    try {
+      localStorage.removeItem(STORAGE_KEY_RSVP_LEGACY);
+    } catch (err) {}
+
+    let isWishesLoading = false;
+    let wishesSyncNotice = '';
+
+    function getGoogleSheetsEndpoint() {
+      return (googleSheetsUrl || DEFAULT_GSHEET_URL || '').trim();
+    }
 
     function getStoredWishes() {
       try {
@@ -1454,7 +1453,7 @@
       } catch (err) {
         console.warn("Ralat membaca localStorage:", err);
       }
-      return [...INITIAL_SAMPLE_WISHES];
+      return [];
     }
 
     function saveStoredWishes(wishes) {
@@ -1472,6 +1471,58 @@
       return div.innerHTML;
     }
 
+    function formatWishDate(timestampVal, dateVal) {
+      const candidate = timestampVal || dateVal;
+      if (!candidate) return '';
+      const raw = String(candidate).trim();
+      const normalized = /^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}(:\d{2})?$/.test(raw)
+        ? raw.replace(/\s+/, 'T') + '+08:00'
+        : raw;
+      const parsed = new Date(normalized);
+      if (!isNaN(parsed.getTime()) && /\d{4}/.test(raw)) {
+        return parsed.toLocaleDateString('ms-MY', { day: 'numeric', month: 'short' });
+      }
+      return dateVal ? String(dateVal).trim() : raw;
+    }
+
+    function pickField(obj, keys, fallback) {
+      for (let i = 0; i < keys.length; i++) {
+        const val = obj[keys[i]];
+        if (val !== undefined && val !== null && String(val).trim() !== '') {
+          return val;
+        }
+      }
+      return fallback;
+    }
+
+    function normalizeWishEntry(raw) {
+      if (!raw || typeof raw !== 'object') return null;
+      const name = String(pickField(raw, ['name', 'nama', 'Nama Tetamu'], '')).trim();
+      const status = String(pickField(raw, ['status', 'statusKehadiran', 'Status Kehadiran'], 'Hadir')).trim();
+      const pax = String(pickField(raw, ['pax', 'bilanganPax', 'Bilangan Pax'], '0')).trim();
+      const wishes = String(pickField(raw, ['wishes', 'ucapan', 'doa', 'Ucapan & Doa'], '')).trim();
+      const timestamp = String(pickField(raw, ['timestamp'], '')).trim();
+      const rawDate = pickField(raw, ['date', 'tarikh', 'Tarikh & Masa'], '');
+      const date = formatWishDate(timestamp, rawDate);
+
+      if (!name && !wishes) return null;
+      return {
+        name: name || 'Tetamu',
+        status: status || 'Hadir',
+        pax: pax || '0',
+        wishes: wishes,
+        date: date,
+        timestamp: timestamp
+      };
+    }
+
+    function updateSyncUi(loading, labelText) {
+      const statusEl = document.getElementById('wishesSyncStatus');
+      const iconEl = document.getElementById('wishesSyncIcon');
+      if (statusEl && labelText) statusEl.innerText = labelText;
+      if (iconEl) iconEl.classList.toggle('animate-spin', !!loading);
+    }
+
     function renderWishesList() {
       const wishes = getStoredWishes();
       const listEl = document.getElementById('wishesList');
@@ -1482,23 +1533,40 @@
       if (countEl) countEl.innerText = wishes.length;
 
       if (wishes.length === 0) {
-        listEl.innerHTML = `
-          <div class="p-4 text-center text-xs text-[#44634a] italic bg-white/60 rounded-xl border border-stone-200">
-            Belum ada ucapan. Jadilah tetamu pertama menitipkan doa!
-          </div>
-        `;
+        if (isWishesLoading) {
+          listEl.innerHTML = `
+            <div class="p-4 text-center text-xs text-[#44634a] italic bg-white/60 rounded-xl border border-stone-200">
+              Memuatkan ucapan tetamu daripada Google Sheets...
+            </div>
+          `;
+        } else if (wishesSyncNotice === 'missing_doget') {
+          listEl.innerHTML = `
+            <div class="p-4 text-center text-xs text-amber-900 bg-amber-50/90 rounded-xl border border-amber-200 space-y-1">
+              <p class="font-semibold">Data Google Sheets belum dapat dipaparkan lagi.</p>
+              <p class="text-[11px] text-amber-800">Fungsi <code class="font-mono bg-amber-100 px-1 rounded">doGet(e)</code> belum aktif pada Google Apps Script anda. Sila tambah dan deploy semula untuk memaparkan ucapan dari Google Sheets.</p>
+            </div>
+          `;
+        } else {
+          listEl.innerHTML = `
+            <div class="p-4 text-center text-xs text-[#44634a] italic bg-white/60 rounded-xl border border-stone-200">
+              Belum ada ucapan. Jadilah tetamu pertama menitipkan doa!
+            </div>
+          `;
+        }
         return;
       }
 
       wishes.forEach(item => {
-        const isHadir = item.status === 'Hadir';
+        const isHadir = String(item.status || '').trim().toLowerCase() === 'hadir';
+        const paxText = String(item.pax || '').trim();
+        const showPax = isHadir && paxText && paxText !== '0';
         const wishCard = document.createElement('div');
         wishCard.className = 'bg-white/90 p-3 rounded-xl border border-[#c4a76c]/30 shadow-xs text-xs animate-fade-in transition';
         wishCard.innerHTML = `
           <div class="flex justify-between items-center mb-1">
             <span class="font-bold text-[#1a2e1d]">${escapeHtml(item.name)}</span>
             <span class="text-[9px] ${isHadir ? 'text-emerald-700 bg-emerald-50' : 'text-rose-700 bg-rose-50'} font-semibold px-1.5 py-0.5 rounded">
-              ${escapeHtml(item.status)} ${isHadir && item.pax ? '(' + escapeHtml(item.pax) + ' pax)' : ''}
+              ${escapeHtml(item.status || (isHadir ? 'Hadir' : 'Tidak Hadir'))} ${showPax ? '(' + escapeHtml(paxText) + ' pax)' : ''}
             </span>
           </div>
           ${item.wishes ? `<p class="text-[#44634a] text-[11px] leading-relaxed">${escapeHtml(item.wishes)}</p>` : ''}
@@ -1506,6 +1574,83 @@
         `;
         listEl.appendChild(wishCard);
       });
+    }
+
+    async function fetchWishesFromGoogleSheets(isManualRefresh = false) {
+      const endpoint = getGoogleSheetsEndpoint();
+      if (!endpoint || !endpoint.startsWith('http')) {
+        renderWishesList();
+        return;
+      }
+
+      isWishesLoading = true;
+      wishesSyncNotice = '';
+      updateSyncUi(true, isManualRefresh ? 'Menyegar...' : 'Memuatkan...');
+      if (getStoredWishes().length === 0) {
+        renderWishesList();
+      }
+
+      try {
+        const separator = endpoint.includes('?') ? '&' : '?';
+        const fetchUrl = `${endpoint}${separator}_t=${Date.now()}`;
+        const response = await fetch(fetchUrl, {
+          method: 'GET',
+          redirect: 'follow'
+        });
+
+        const rawText = await response.text();
+        if (rawText.trim().startsWith('<')) {
+          if (rawText.includes('doGet')) {
+            wishesSyncNotice = 'missing_doget';
+            console.warn('Google Sheets GET: Fungsi doGet() belum ditambah dalam Google Apps Script.');
+          } else {
+            wishesSyncNotice = 'html_error';
+            console.warn('Google Sheets GET memulangkan halaman HTML berbanding JSON.');
+          }
+          updateSyncUi(false, 'Perlu doGet');
+          return;
+        }
+
+        const payload = JSON.parse(rawText);
+        let rawRows = null;
+        if (Array.isArray(payload)) {
+          rawRows = payload;
+        } else if (payload && Array.isArray(payload.data)) {
+          rawRows = payload.data;
+        } else if (payload && Array.isArray(payload.rows)) {
+          rawRows = payload.rows;
+        } else if (payload && Array.isArray(payload.wishes)) {
+          rawRows = payload.wishes;
+        }
+
+        if (!rawRows) {
+          throw new Error(payload && payload.message ? payload.message : 'Format data Google Sheets tidak sah.');
+        }
+
+        const sheetWishes = rawRows
+          .map(normalizeWishEntry)
+          .filter(Boolean);
+
+        // Kekalkan hantaran baharu (< 60 saat) buat sementara jika belum muncul dalam sheet
+        const now = Date.now();
+        const pendingLocal = getStoredWishes().filter(localItem => {
+          if (!localItem._pendingUntil || localItem._pendingUntil <= now) return false;
+          return !sheetWishes.some(sItem =>
+            sItem.name.toLowerCase() === String(localItem.name || '').trim().toLowerCase() &&
+            sItem.wishes === String(localItem.wishes || '').trim()
+          );
+        });
+
+        saveStoredWishes([...pendingLocal, ...sheetWishes]);
+        wishesSyncNotice = '';
+        updateSyncUi(false, 'Terkini');
+      } catch (err) {
+        console.warn('Gagal memuatkan ucapan dari Google Sheets:', err);
+        updateSyncUi(false, 'Tempatan');
+      } finally {
+        isWishesLoading = false;
+        renderWishesList();
+      }
     }
 
     // RSVP Submit Handler with persistent storage
@@ -1530,7 +1675,8 @@
         pax: status === 'Hadir' ? pax : '0',
         wishes: wishes,
         date: dateStr,
-        timestamp: today.toISOString()
+        timestamp: today.toISOString(),
+        _pendingUntil: Date.now() + 60000
       };
 
       const currentWishes = getStoredWishes();
@@ -1539,14 +1685,24 @@
       renderWishesList();
 
       // Send to Google Sheets Webhook if configured
-      const endpoint = (googleSheetsUrl || DEFAULT_GSHEET_URL || '').trim();
+      const endpoint = getGoogleSheetsEndpoint();
       if (endpoint && endpoint.startsWith('http')) {
+        const sheetPayload = {
+          name: newEntry.name,
+          status: newEntry.status,
+          pax: newEntry.pax,
+          wishes: newEntry.wishes,
+          date: newEntry.date,
+          timestamp: newEntry.timestamp
+        };
         try {
           fetch(endpoint, {
             method: 'POST',
             mode: 'no-cors',
             headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-            body: JSON.stringify(newEntry)
+            body: JSON.stringify(sheetPayload)
+          }).then(() => {
+            setTimeout(() => fetchWishesFromGoogleSheets(false), 2500);
           }).catch(err => console.warn("Google Sheet sync notice:", err));
         } catch (err) {
           console.warn("Fetch error:", err);
@@ -1585,13 +1741,15 @@
     function resetRsvpData() {
       if (confirm("Adakah anda pasti ingin mengosongkan semua rekod RSVP dalam pelayar ini?")) {
         localStorage.removeItem(STORAGE_KEY_RSVP);
+        localStorage.removeItem(STORAGE_KEY_RSVP_LEGACY);
         renderWishesList();
-        alert("Semua data RSVP telah dikosongkan.");
+        alert("Semua data RSVP dalam pelayar ini telah dikosongkan.");
       }
     }
 
-    // Render immediately
+    // Render cache immediately & fetch live wishes from Google Sheets
     renderWishesList();
+    fetchWishesFromGoogleSheets(false);
 
     // Google Calendar Event Generator
     function addToGoogleCalendar() {
